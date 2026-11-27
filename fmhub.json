@@ -1,0 +1,13 @@
+{
+  "what": "A two-track sample chopper for night-bus garage. A 2-step break and a ghost vocal, cut into 8 or 16 slices, played from pads, keys and a 16-step sequencer, smeared through tape wobble, blur, crackle, rain and a dark reverb. Record IN 1 and chop it on the beat. Eight presets.",
+  "author": "Bexx",
+  "kinds": [
+    "groove",
+    "drums"
+  ],
+  "video": "https://github.com/Bexx1984/ghostchop/raw/main/ghostchop_60s.mp4",
+  "image": "docs/card.png",
+  "color": "#7FA8C9",
+  "sounds": "none",
+  "verify": "hub-XXXXXXXX"
+}
