@@ -8,6 +8,5 @@
   "video": "https://github.com/Bexx1984/ghostchop/raw/main/ghostchop_60s.mp4",
   "image": "docs/card.png",
   "color": "#7FA8C9",
-  "sounds": "none",
-  "verify": "hub-XXXXXXXX"
+  "sounds": "none"
 }
