@@ -4,7 +4,8 @@
  * played from the pads, the keys and a 16-step sequencer, smeared through tape wobble, blur, vinyl crackle, rain and
  * a long dark reverb.
  *
- *   A track (DRUMS / GHOST) · B its source (BREAK, GHOST VOX, DARK CHORDS, REC) · DATA the pattern (1-4)
+ *   A track (DRUMS / GHOST) · B preset · DATA the pattern (1-4)
+ *   SHIFT + B: start page = step through the slices (each one plays) · other pages = the track's source
  *   K1 SOUND · K2 SLICE · K3 TAPE · K4 GROOVE · K5 FX · K6 SEQ     RETURN: the start page
  *   F1 REC (IN 1 into the REC source) · F2 CHOP 8/16 · F3 REV slice · F4 HALF time · F5 FREEZE (hold) · F6 RAND (SHIFT: CLEAR)
  *   PADS: slices (SHIFT: select) · KEYS: the selected slice, chromatic · notes 36-51 over MIDI: slices 1-16
@@ -565,7 +566,7 @@ static void trigger(int t, int slice, float vel) { qpush(1, t, slice, 255, 0, 0,
 
 static const char *const HELP_START[] = {
   "PADS", "slices (SHIFT: pick)", "KEYS", "slice, chromatic", "A · B · DATA", "track · preset · pat",
-  "SHIFT + B", "the track's source", "SHIFT + F5", "save to USER",
+  "SHIFT + B", "slice: pick + play", "SHIFT+B pages", "the track's source", "SHIFT + F5", "save to USER",
   "ENC 1-4", "the values shown", "K1-K6", "the pages", "F1 REC", "record IN 1",
   "F2 CHOP", "8 or 16 slices", "F3 REV", "reverse the slice", "F4 HALF", "half time",
   "F5 FREEZE", "hold: repeat", "F6 RAND", "new pattern", "SHIFT+F6", "clear pattern", "SHIFT+F4", "mute the track",
@@ -869,6 +870,10 @@ void vibe_on_event(const vibe_event *e)
     if (e->id == VE_B) {
       int k = take(VE_B, e->value); if (!k) break;
       if (page == PG_SEQ) { int p = cur_pat & 3, s = sel_step & 15, x = pat[t][p][s] + k, n = t_chop[t]; pat[t][p][s] = (uint8_t)(x < 0 ? 0 : x > n ? n : x); }
+      else if (shift && page == PG_START) {             /* v0.3: step through the chops right on the start page */
+        int n = t_chop[t], s = ((sel_slice[t] + k) % n + n) % n;
+        trigger(t, s, 0.8f);                            /* select it and play it, so you hear where you are */
+      }
       else if (shift) { int s = ((int)t_src[t] + k + S_COUNT * 8) % S_COUNT; t_src[t] = (uint8_t)s; }
       else step_preset(k);
       break;
@@ -1028,6 +1033,8 @@ static void wave(int s, int t, int x0, int y0, int w, int h, int a_slice, int b_
     vg_rect(x0 + c, mid - hh, 1, hh * 2, cc);
   }
   for (int k = a_slice + 1; k < b_slice; k++) { int xx = x0 + (k - a_slice) * w / (b_slice - a_slice); vg_rect(xx, y0, 1, h, LINE); }
+  if (b_slice - a_slice == n && sel >= 0 && sel < n)   /* v0.3: the selected slice framed in the track's colour */
+    vg_frame(x0 + sel * w / n, y0, (sel + 1) * w / n - sel * w / n, h, 2, TRK_COL[t]);
   if (s == S_REC && src_len[S_REC] == 0 && rec_state != 2)
     vg_text(rec_state == 1 ? "REC waits for the bar ..." : "empty - F1 REC records IN 1", x0 + w / 2, mid - 8, VG_MED, MUTED, VG_CENTER);
 }
