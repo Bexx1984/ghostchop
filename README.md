@@ -26,7 +26,7 @@ parameter too.
 | | |
 |---|---|
 | **A · B · DATA** | track (DRUMS / GHOST) · preset · pattern 1–4 |
-| **SHIFT + B** | the track's source: 2-STEP BREAK, GHOST VOX, DARK CHORDS, REC |
+| **SHIFT + B** | start page: step through the slices – each one plays as you turn (no need to open SLICE) · other pages: the track's source (2-STEP BREAK, GHOST VOX, DARK CHORDS, REC) |
 | **SHIFT + F5** | save everything to a USER slot (8 of them, kept in the DAW project / on the card) |
 | **K1–K6** | SOUND · SLICE · TAPE · GROOVE · FX · SEQ (again: back) · **RETURN** the start page |
 | **Encoders 1–4** | the four values on the page (start page: PITCH · BLUR · CRACKLE · SWING) |
