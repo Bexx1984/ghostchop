@@ -407,19 +407,30 @@ static void normalise(float *b, int n, float to)
   if (m > 0) { float g = to / m; for (int i = 0; i < n; i++) b[i] *= g; }
 }
 
-/* a 2-step garage break, 2 bars at 138 BPM: kick, snare, rim, hats, shaker */
+/* a 2-step garage break, 2 bars at 138 BPM: kick, snare, rim, hats, shaker (v0.4.1: a fatter kick and snare) */
 static void hit(float *b, int n, int at, int kind, float vel)
 {
-  vd_svf f = { 0, 0 }; vd_noise nz = { (uint32_t)(at * 7919 + kind * 131 + 1) };
-  float ph = 0; int len = (int)(0.5f * SR);
+  vd_svf f = { 0, 0 }, f2 = { 0, 0 }; vd_noise nz = { (uint32_t)(at * 7919 + kind * 131 + 1) };
+  float ph = 0, ph2 = 0; int len = (int)((kind == 0 ? 0.6f : 0.5f) * SR);
   for (int i = 0; i < len && at + i < n; i++) {
     float t = (float)i / SR, s = 0;
     switch (kind) {
-    case 0: { float fq = 48.0f + 120.0f * vd_exp2(-t * 45.0f); ph += fq / SR; if (ph >= 1) ph -= 1;
-              s = vd_sin(ph) * vd_exp2(-t * 11.0f) * 1.1f + (i < 40 ? vd_noise_next(&nz) * 0.3f : 0); } break;
-    case 1: { ph += 185.0f / SR; if (ph >= 1) ph -= 1;
-              float nn = vd_svf_run(&f, vd_noise_next(&nz), 2400.0f, 0.7f, SR).bp;
-              s = vd_sin(ph) * vd_exp2(-t * 35.0f) * 0.45f + nn * vd_exp2(-t * 17.0f) * 0.9f; } break;
+    case 0: { /* kick: a sub body that rings, a punchy pitch drop, a click on top, driven for harmonics */
+              float fq = 50.0f + 190.0f * vd_exp2(-t * 38.0f) + 40.0f * vd_exp2(-t * 160.0f);
+              ph += fq / SR; if (ph >= 1) ph -= 1;
+              float body = vd_sin(ph) * (0.75f * vd_exp2(-t * 6.5f) + 0.35f * vd_exp2(-t * 30.0f));
+              float clk = i < 120 ? vd_svf_run(&f, vd_noise_next(&nz), 3200.0f, 1.2f, SR).bp * vd_exp2(-t * 900.0f) * 1.6f : 0;
+              s = vd_tanh((body * 1.15f + clk) * 2.1f) * 0.95f; } break;
+    case 1: { /* snare: two tuned shells, a wide noise body, a short clap and some sizzle */
+              ph += (196.0f + 40.0f * vd_exp2(-t * 60.0f)) / SR; if (ph >= 1) ph -= 1;
+              ph2 += 338.0f / SR; if (ph2 >= 1) ph2 -= 1;
+              float nzv = vd_noise_next(&nz);
+              float shell = (vd_sin(ph) * 0.6f + vd_sin(ph2) * 0.3f) * vd_exp2(-t * 26.0f);
+              float body = vd_svf_run(&f, nzv, 1900.0f, 0.6f, SR).bp * vd_exp2(-t * 13.0f) * 1.1f;
+              float siz = vd_svf_run(&f2, nzv, 6500.0f, 0.7f, SR).hp * vd_exp2(-t * 20.0f) * 0.35f;
+              float tc = t * 1000.0f, clap = 0;
+              if (tc < 30.0f) { float u = tc < 10.0f ? tc : (tc < 20.0f ? tc - 10.0f : tc - 20.0f); clap = nzv * vd_exp2(-u * 0.45f) * 0.35f; }
+              s = vd_tanh((shell + body + siz + clap) * 1.6f) * 0.85f; } break;
     case 2: s = vd_svf_run(&f, vd_noise_next(&nz), 7500.0f, 0.8f, SR).hp * vd_exp2(-t * 85.0f) * 0.35f; break;
     case 3: s = vd_svf_run(&f, vd_noise_next(&nz), 7000.0f, 0.8f, SR).hp * vd_exp2(-t * 13.0f) * 0.25f; break;
     case 4: s = vd_svf_run(&f, vd_noise_next(&nz), 1750.0f, 6.0f, SR).bp * vd_exp2(-t * 110.0f) * 1.2f; break;
@@ -435,14 +446,24 @@ static void gen_break(float *b, int *len)
   memset(b, 0, sizeof(float) * (size_t)n);
   static const uint8_t K[] = { 0, 10, 16, 26, 29 }, SN[] = { 4, 12, 20, 28 }, RIM[] = { 3, 9, 19, 25 };
   for (int i = 0; i < 5; i++) hit(b, n, (int)(K[i] * s16 * SR), 0, i == 4 ? 0.6f : 1.0f);
-  for (int i = 0; i < 4; i++) hit(b, n, (int)(SN[i] * s16 * SR), 1, 1.0f);
+  for (int i = 0; i < 4; i++) hit(b, n, (int)(SN[i] * s16 * SR), 1, 0.9f);
   hit(b, n, (int)(15 * s16 * SR), 1, 0.25f); hit(b, n, (int)(23 * s16 * SR), 1, 0.3f);
-  for (int i = 0; i < 4; i++) hit(b, n, (int)(RIM[i] * s16 * SR), 4, 0.5f);
-  for (int i = 2; i < 32; i += 4) hit(b, n, (int)(i * s16 * SR), (i == 14 || i == 30) ? 3 : 2, 1.0f);
-  hit(b, n, (int)(7 * s16 * SR), 2, 0.5f); hit(b, n, (int)(23 * s16 * SR), 2, 0.5f);
-  for (int i = 1; i < 32; i += 2) hit(b, n, (int)(i * s16 * SR), 5, 0.6f + 0.4f * ((i >> 1) & 1));
-  float lp = 0;
-  for (int i = 0; i < n; i++) { lp += (b[i] - lp) * 0.55f; b[i] = vd_tanh(lp * 1.4f); }
+  for (int i = 0; i < 4; i++) hit(b, n, (int)(RIM[i] * s16 * SR), 4, 0.45f);
+  for (int i = 2; i < 32; i += 4) hit(b, n, (int)(i * s16 * SR), (i == 14 || i == 30) ? 3 : 2, 0.85f);
+  hit(b, n, (int)(7 * s16 * SR), 2, 0.45f); hit(b, n, (int)(23 * s16 * SR), 2, 0.45f);
+  for (int i = 1; i < 32; i += 2) hit(b, n, (int)(i * s16 * SR), 5, 0.5f + 0.35f * ((i >> 1) & 1));
+  /* the bus: warm top, a little low shelf, glue compression, then tape-ish drive */
+  float lp = 0, lo = 0, env = 0;
+  float ca = 1.0f - vd_exp2(-1.0f / (0.004f * SR)), cr = 1.0f - vd_exp2(-1.0f / (0.12f * SR));
+  float cl = 1.0f - vd_exp2(-6.2832f * 110.0f / SR);
+  for (int i = 0; i < n; i++) {
+    lp += (b[i] - lp) * 0.72f;
+    lo += (lp - lo) * cl;
+    float x = lp + lo * 0.6f;
+    float a = vd_absf(x); env += (a - env) * (a > env ? ca : cr);
+    float g = env > 0.35f ? vd_pow(0.35f / env, 0.6f) : 1.0f;
+    b[i] = vd_tanh(x * g * 1.9f);
+  }
   normalise(b, n, 0.9f); *len = n;
 }
 
