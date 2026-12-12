@@ -1,5 +1,10 @@
 /* SPDX-License-Identifier: MIT – Copyright 2026 Bexx (Piotr Zalewski). Built with the VIBE FM SDK (Apache-2.0).
  *
+ * v0.4: ratchets (SHIFT + ENC 3 on SEQ: 1-4 hits in a step), a pattern chain (SHIFT + ENTER adds the pattern,
+ *       SHIFT + RETURN clears it; it follows the bar and the DAW's song position), DUCK (the ghost dips under the
+ *       drums, FX page ENC 3), three oldschool rave sources (RAVE BREAK, RAVE STAB, HOOVER) and seven new
+ *       presets: DUBPLATE 140, SPEED GARAGE, DEEP 2-STEP, ROLLER, RAVE 92, HOOVER DIVE, WAREHOUSE.
+ *
  * GHOST CHOP – a two-track sample chopper for night-bus garage: a 2-step break and a ghost vocal, cut into slices,
  * played from the pads, the keys and a 16-step sequencer, smeared through tape wobble, blur, vinyl crackle, rain and
  * a long dark reverb.
@@ -28,8 +33,10 @@ VIBE_PARALLEL_AUDIO
 /* ---------------------------------------------------------------------------------------------- the sources ---- */
 #define MAXSEC 4.2f
 #define MAXF   403200                  /* 4.2 s at 96 kHz */
-enum { S_BREAK, S_VOX, S_CHORDS, S_REC, S_COUNT };
-static const char *const SRC_NAME[S_COUNT] = { "2-STEP BREAK", "GHOST VOX", "DARK CHORDS", "REC  (IN 1)" };
+/* v0.4: three oldschool rave sources after REC (so REC keeps its number in saved projects) */
+enum { S_BREAK, S_VOX, S_CHORDS, S_REC, S_RAVEBRK, S_STAB, S_HOOVER, S_COUNT };
+static const char *const SRC_NAME[S_COUNT] = { "2-STEP BREAK", "GHOST VOX", "DARK CHORDS", "REC  (IN 1)",
+  "RAVE BREAK", "RAVE STAB", "HOOVER" };
 static float SRC[S_COUNT][MAXF];
 static volatile int src_len[S_COUNT];          /* frames; S_REC written by the audio (after a take), the rest at init */
 static volatile float src_gain[S_COUNT];       /* control flow: playback gain (REC normalised after a take) */
@@ -51,16 +58,24 @@ static volatile uint8_t pat[TRACKS][PATS][STEPS];      /* slice + 1, 0 = off */
 static volatile int8_t  ptune[TRACKS][PATS][STEPS];
 static volatile uint8_t pacc[TRACKS][PATS][STEPS];
 static volatile uint8_t pprob[TRACKS][PATS][STEPS];   /* 0..100 */
+static volatile uint8_t pratch[TRACKS][PATS][STEPS];  /* v0.4: ratchet – 0/1 one hit, 2-4 hits in the step */
 static volatile int cur_pat;
+/* v0.4: the pattern chain (song mode) – written by the control flow; the audio picks the bar's pattern from it */
+#define CHAIN_MAX 8
+static volatile uint8_t chain[CHAIN_MAX];
+static volatile int chain_len;
+static volatile int play_pat;                           /* audio: the pattern the sequencer plays now */
 static int cur_preset;                      /* control flow: the preset chosen last (B) */
 static volatile int freeze;
 
 /* ---------------------------------------------------------------------------------------------- parameters ----- */
 enum { P_PITCH1, P_PITCH2, P_ATT1, P_ATT2, P_REL1, P_REL2, P_SEND1, P_SEND2,
        P_BLUR, P_CRACKLE, P_RAIN, P_SPACE, P_WOBBLE, P_WRATE, P_SWING, P_TEMPO, P_VOLUME, P_DRIVE,
-       P_LVL1, P_LVL2, P_MUTE1, P_MUTE2, P_SELECT, P_HALF, P_REPEAT, P_PRESET, P_COUNT };
-#define NPRE 16
+       P_LVL1, P_LVL2, P_MUTE1, P_MUTE2, P_SELECT, P_HALF, P_REPEAT, P_PRESET, P_DUCK, P_COUNT };
+#define NFAC 15                                 /* v0.4: fifteen factory presets (were eight), then the eight USER slots */
+#define NPRE (NFAC + 8)
 static const char *const PRE_NAME[NPRE] = { "NIGHT BUS", "SODIUM", "LAST TRAIN", "PIRATE FM", "UNDERPASS 170", "WET CONCRETE", "2AM CHOIR", "INIT",
+  "DUBPLATE 140", "SPEED GARAGE", "DEEP 2-STEP", "ROLLER", "RAVE 92", "HOOVER DIVE", "WAREHOUSE",
   "USER 1", "USER 2", "USER 3", "USER 4", "USER 5", "USER 6", "USER 7", "USER 8" };
 static const char *const OFFON[2] = { "OFF", "ON" };
 static const char *const TRKS[2] = { "DRUMS", "GHOST" };
@@ -91,11 +106,12 @@ static const vibe_param PARAMS[P_COUNT] = {
   { "mix_select",  "Track",       1, 2, 1,     "",   2, TRKS },
   { "half",     "Half Time",     0, 1, 0,      "",   2, OFFON },
   { "repeat",   "Freeze Rate",   0, 3, 1,      "",   4, REPS },
-  { "preset",   "Preset",        0, 15, 0,     "",   16, PRE_NAME },
+  { "preset",   "Preset",        0, NPRE - 1, 0, "",  NPRE, PRE_NAME },
+  { "duck",     "Ghost Duck",    0, 1, 0,      "",   0, 0 },            /* v0.4: the ghost ducks under the drums */
 };
 static const char *const GROUPS[P_COUNT] = { "DRUMS", "GHOST", "DRUMS", "GHOST", "DRUMS", "GHOST", "DRUMS", "GHOST",
   "TAPE", "DUST", "DUST", "SPACE", "TAPE", "TAPE", "GROOVE", "GROOVE", "OUTPUT", "TAPE",
-  "MIXER", "MIXER", "MIXER", "MIXER", "MIXER", "GROOVE", "GROOVE", "PRESET" };
+  "MIXER", "MIXER", "MIXER", "MIXER", "MIXER", "GROOVE", "GROOVE", "PRESET", "MIXER" };
 static float P(int i) { return vibe_param_get(i); }
 
 /* ---------------------------------------------------------------------------------------------- note queue ----- */
@@ -185,17 +201,27 @@ static void voice_off(int tr, int key)
 
 static uint32_t arand(void) { uint32_t x = an.s ? an.s : 0x9E3779B9u; x ^= x << 13; x ^= x >> 17; x ^= x << 5; an.s = x; return x; }
 
-static void seq_step(int st, int frame)
+/* v0.4 ratchet: the hits still to come in this step, per track */
+static int rat_left[TRACKS], rat_slice[TRACKS], rat_tune[TRACKS];
+static double rat_cnt[TRACKS], rat_gap[TRACKS];
+static float rat_vel[TRACKS];
+static float duck_env;
+
+static void seq_step(int st, int p, double step_frames)
 {
-  (void)frame;
-  int p = cur_pat & 3;
   for (int t = 0; t < TRACKS; t++) {
+    rat_left[t] = 0;
     int s = pat[t][p][st];
     if (!s) continue;
     if (P(t ? P_MUTE2 : P_MUTE1) > 0.5f) continue;
     if ((int)(arand() % 100) >= pprob[t][p][st]) continue;
     float vel = pacc[t][p][st] ? 1.0f : 0.72f;
     voice_start(t, s - 1, 255, ptune[t][p][st], 0, vel);
+    int r = pratch[t][p][st];
+    if (r >= 2 && r <= 4) {
+      rat_left[t] = r - 1; rat_gap[t] = step_frames / (double)r; rat_cnt[t] = rat_gap[t];
+      rat_slice[t] = s - 1; rat_tune[t] = ptune[t][p][st]; rat_vel[t] = vel * 0.82f;
+    }
   }
 }
 
@@ -241,6 +267,9 @@ void vibe_on_audio(const float *in, float *out_l, float *out_r, int frames)
   if (vd_absf(blur - blur_now) > 0.002f) { blur_now = blur; vd_svf_set(&blur_c, 18000.0f * vd_exp2(-blur * 5.0f), 0.75f, SR); }
   float fb = 0.70f + 0.28f * P(P_SPACE), damp = 0.35f, send1 = P(P_SEND1), send2 = P(P_SEND2);
   float wob = P(P_WOBBLE), wrate = P(P_WRATE), crk = P(P_CRACKLE), rain = P(P_RAIN);
+  float duck = P(P_DUCK), duck_rel = vd_exp2(-1.4427f / (0.14f * SR));
+  int clen = chain_len; if (clen < 0) clen = 0; if (clen > CHAIN_MAX) clen = CHAIN_MAX;
+  double step_frames = s16 * (half ? 2.0 : 1.0);
   float drive = 1.0f + P(P_DRIVE) * 3.0f, dnorm = 1.0f / vd_tanh(drive * 0.6f) * 0.6f * 1.4f, vol = P(P_VOLUME);
   int frz = freeze, rep = (int)(P(P_REPEAT) + 0.5f);
   double rep_len = rep == 0 ? s16 * 2 : rep == 1 ? s16 : rep == 2 ? s16 * 0.5 : s16 * 4.0 / 3.0;
@@ -256,11 +285,21 @@ void vibe_on_audio(const float *in, float *out_l, float *out_r, int frames)
       int late = (st & 1) ? (int)swing : 0;
       if (st != last_step && in16 >= late) {
         last_step = st; step_now = st;
-        if (!frz) seq_step(st, n);
+        int bar = s >= 0 ? s / 16 : (s - 15) / 16;              /* v0.4: the chain follows the bar (and the DAW's song position) */
+        int p = cur_pat & 3;
+        if (clen > 0) p = chain[((bar % clen) + clen) % clen] & 3;
+        play_pat = p;
+        if (!frz) seq_step(st, p, step_frames);
         if (rec_state == 1 && st == 0) { rec_state = 2; rec_pos = 0; }
       }
       pos16 += per;
     }
+    /* v0.4 ratchet: the rest of the step's hits */
+    for (int t = 0; t < TRACKS; t++)
+      if (rat_left[t] > 0 && play && !frz) {
+        rat_cnt[t] -= 1.0;
+        if (rat_cnt[t] <= 0.0) { voice_start(t, rat_slice[t], 255, rat_tune[t], 0, rat_vel[t]); rat_vel[t] *= 0.9f; rat_left[t]--; rat_cnt[t] += rat_gap[t]; }
+      } else rat_left[t] = 0;
     /* FREEZE: the last slice again and again */
     if (frz && frz_tr >= 0) {
       if (--frz_left <= 0) { frz_left = (int)rep_len; voice_start(frz_tr, frz_slice, 255, frz_tune, frz_rev, frz_vel); }
@@ -288,6 +327,13 @@ void vibe_on_audio(const float *in, float *out_l, float *out_r, int frames)
       float o = x * v->env * v->gain;
       bus[v->tr][0] += o * (1.0f - v->pan); bus[v->tr][1] += o * (1.0f + v->pan);
     }
+    /* v0.4 ducking: follow the drums, pull the ghost down under them */
+    if (duck > 0.001f) {
+      float dlev = vd_maxf(vd_absf(bus[0][0]), vd_absf(bus[0][1]));
+      if (dlev > duck_env) duck_env += (dlev - duck_env) * 0.25f; else duck_env *= duck_rel;
+      float g = 1.0f - duck * 0.85f * vd_clamp(duck_env * 2.5f, 0, 1);
+      bus[1][0] *= g; bus[1][1] *= g;
+    } else duck_env = 0;
     float dl = bus[0][0] + bus[1][0], dr = bus[0][1] + bus[1][1];
     float sl = bus[0][0] * send1 + bus[1][0] * send2, sr2 = bus[0][1] * send1 + bus[1][1] * send2;
     /* reverb */
@@ -351,7 +397,7 @@ void vibe_on_audio(const float *in, float *out_l, float *out_r, int frames)
     float a = vd_absf(ol); if (a > peak) peak = a;
   }
   level_meter = peak > level_meter ? peak : level_meter * 0.92f;
-  if (!play) { last_step = -1; step_now = -1; }
+  if (!play) { last_step = -1; step_now = -1; play_pat = cur_pat & 3; }
 }
 
 /* ================================================================================================= SOURCES ===== */
@@ -465,6 +511,82 @@ static void gen_chords(float *b, int *len)
   normalise(b, n, 0.85f); *len = n;
 }
 
+/* v0.4 – RAVE BREAK: a real-drum break (CC0 hits, see rave_break_cc0.h), 2 bars at 140 BPM, 44.1 kHz */
+#include "rave_break_cc0.h"
+static void gen_ravebreak(float *b, int *len)
+{
+  int n = RAVE_BREAK_LEN; if (n > MAXF - 4) n = MAXF - 4;
+  for (int i = 0; i < n; i++) b[i] = (float)RAVE_BREAK_PCM[i] / 32767.0f;
+  *len = n;
+}
+
+/* v0.4 – RAVE STAB: eight minor stabs, a half second each – detuned saws and a square, a snapping filter */
+static void gen_stab(float *b, int *len)
+{
+  static const uint8_t ROOT[8] = { 48, 48, 51, 53, 46, 48, 55, 43 };
+  static const int8_t IV[4] = { 0, 3, 7, 12 };                       /* a minor triad and its octave */
+  int n = (int)(4.0f * SR); if (n > MAXF - 4) n = MAXF - 4;
+  int seg = n / 8;
+  memset(b, 0, sizeof(float) * (size_t)n);
+  for (int c = 0; c < 8; c++) {
+    int a0 = c * seg;
+    for (int v = 0; v < 4; v++) {
+      float fr = vd_mtof((float)(ROOT[c] + IV[v]));
+      float d[3] = { fr * vd_exp2(0.1f / 12) / SR, fr * vd_exp2(-0.1f / 12) / SR, fr / SR };
+      float ph[3] = { v * 0.21f, v * 0.47f, v * 0.11f };
+      for (int i = 0; i < seg; i++) {
+        float s = 0;
+        for (int o = 0; o < 2; o++) { ph[o] += d[o]; if (ph[o] >= 1) ph[o] -= 1; s += vd_saw(ph[o], d[o]); }
+        ph[2] += d[2]; if (ph[2] >= 1) ph[2] -= 1;
+        s += (ph[2] < 0.5f ? 0.6f : -0.6f);
+        b[a0 + i] += s * 0.12f;
+      }
+    }
+    vd_svf f = { 0, 0 };
+    for (int i = 0; i < seg; i++) {
+      float t = (float)i / SR;
+      float env = vd_minf(1, t / 0.004f) * vd_exp2(-t * 7.0f);
+      float cut = 900.0f + 7000.0f * vd_exp2(-t * 18.0f);
+      b[a0 + i] = vd_svf_run(&f, b[a0 + i], cut, 1.6f, SR).lp * env;
+    }
+  }
+  for (int i = 0; i < n; i++) b[i] = vd_tanh(b[i] * 1.6f);
+  normalise(b, n, 0.9f); *len = n;
+}
+
+/* v0.4 – HOOVER: eight notes, the classic: a swarm of detuned pulse-saws, swooping up into the note and diving out */
+static void gen_hoover(float *b, int *len)
+{
+  static const uint8_t NOTE[8] = { 48, 48, 46, 51, 48, 43, 46, 41 };
+  static const float DT[7] = { -0.32f, -0.2f, -0.08f, 0, 0.09f, 0.21f, 0.33f };
+  int n = (int)(4.0f * SR); if (n > MAXF - 4) n = MAXF - 4;
+  int seg = n / 8;
+  float ph[7] = { 0, .13f, .27f, .41f, .55f, .69f, .83f }, ph2[7] = { .5f, .63f, .77f, .91f, .05f, .19f, .33f }, sph = 0;
+  vd_svf f = { 0, 0 };
+  for (int k = 0; k < 8; k++) {
+    float L = (float)seg / SR;
+    for (int i = 0; i < seg; i++) {
+      float t = (float)i / SR;
+      float bend = -12.0f * vd_exp2(-t * 28.0f);                                   /* the swoop up */
+      if (t > L - 0.18f) bend -= 14.0f * (t - (L - 0.18f)) / 0.18f;                 /* the dive out */
+      float pw = 0.5f + 0.35f * vd_sin(t * 0.9f + k * 0.3f);
+      float s = 0;
+      for (int v = 0; v < 7; v++) {
+        float dd = vd_mtof((float)NOTE[k] + bend + DT[v]) / SR;
+        ph[v] += dd; if (ph[v] >= 1) ph[v] -= 1;
+        ph2[v] = ph[v] + pw; if (ph2[v] >= 1) ph2[v] -= 1;
+        s += vd_saw(ph[v], dd) - vd_saw(ph2[v], dd);                                 /* a saw minus a shifted saw: a pulse */
+      }
+      sph += vd_mtof((float)NOTE[k] + bend - 12.0f) / SR; if (sph >= 1) sph -= 1;
+      float sub = vd_sin(sph) * 0.4f;
+      float env = vd_minf(1, t / 0.01f) * (t > L - 0.04f ? vd_maxf(0, (L - t) / 0.04f) : 1.0f);
+      b[k * seg + i] = (vd_svf_run(&f, s * 0.11f + sub, 3800.0f, 0.9f, SR).lp) * env;
+    }
+  }
+  for (int i = 0; i < n; i++) b[i] = vd_tanh(b[i] * 1.4f);
+  normalise(b, n, 0.9f); *len = n;
+}
+
 /* ================================================================================================= STORAGE ===== */
 typedef struct {
   uint32_t magic, ver;
@@ -478,9 +600,30 @@ static saved sv;
 static int16_t rec16[MAXF + 4];
 static int rec_saved_n = -1;
 
+/* v0.4: ratchets and the chain live in a file of their own, so a v0.3 state.bin still loads as it was */
+typedef struct { uint32_t magic, ver; uint8_t ratch[TRACKS][PATS][STEPS]; uint8_t chain[CHAIN_MAX]; int32_t chain_len; } saved4;
+#define MAGIC4 0x47484334u
+static saved4 sv4;
+static void save_state4(void)
+{
+  sv4.magic = MAGIC4; sv4.ver = 4;
+  for (int t = 0; t < TRACKS; t++) for (int p = 0; p < PATS; p++) for (int s = 0; s < STEPS; s++) sv4.ratch[t][p][s] = pratch[t][p][s];
+  for (int i = 0; i < CHAIN_MAX; i++) sv4.chain[i] = chain[i];
+  sv4.chain_len = chain_len;
+  vibe_store_write("state4.bin", &sv4, (int)sizeof sv4);
+}
+static void load_state4(void)
+{
+  if (vibe_store_read("state4.bin", &sv4, (int)sizeof sv4) != (int)sizeof sv4 || sv4.magic != MAGIC4) return;
+  for (int t = 0; t < TRACKS; t++) for (int p = 0; p < PATS; p++) for (int s = 0; s < STEPS; s++) pratch[t][p][s] = sv4.ratch[t][p][s] <= 4 ? sv4.ratch[t][p][s] : 0;
+  for (int i = 0; i < CHAIN_MAX; i++) chain[i] = sv4.chain[i] & 3;
+  chain_len = sv4.chain_len >= 0 && sv4.chain_len <= CHAIN_MAX ? sv4.chain_len : 0;
+}
+
 static void save_state(void)
 {
-  sv.magic = MAGIC; sv.ver = 2; sv.cur_pat = cur_pat; sv.preset = cur_preset;
+  save_state4();
+  sv.magic = MAGIC; sv.ver = 4; sv.cur_pat = cur_pat; sv.preset = cur_preset;
   for (int t = 0; t < TRACKS; t++) sv.choke[t] = t_choke[t];
   for (int t = 0; t < TRACKS; t++) {
     sv.src[t] = t_src[t]; sv.chop[t] = t_chop[t];
@@ -503,7 +646,10 @@ static void save_rec(void)
 static int load_state(void)
 {
   if (vibe_store_read("state.bin", &sv, (int)sizeof sv) != (int)sizeof sv || sv.magic != MAGIC) return 0;
-  cur_pat = sv.cur_pat & 3; cur_preset = sv.preset >= 0 && sv.preset < NPRE ? sv.preset : 0;
+  int pr = sv.preset;
+  if (sv.ver <= 2 && pr >= 8) pr += NFAC - 8;   /* v0.3 saved USER 1-8 as 8-15: they moved up past the new factory presets */
+  else if (sv.ver == 3 && pr >= 12) pr += NFAC - 12;   /* a 0.4 test build had twelve factory presets */
+  cur_pat = sv.cur_pat & 3; cur_preset = pr >= 0 && pr < NPRE ? pr : 0;
   for (int t = 0; t < TRACKS; t++) t_choke[t] = sv.choke[t] & 1;
   for (int t = 0; t < TRACKS; t++) {
     t_src[t] = sv.src[t] < S_COUNT ? sv.src[t] : (uint8_t)t; t_chop[t] = sv.chop[t] == 8 ? 8 : 16;
@@ -534,7 +680,7 @@ static int page, help, shift, sel_slice[TRACKS], sel_step, frz_btn;
 static float enc_acc[VE_COUNT];
 static int seen_rec_done, input_asked;
 static float peaks[S_COUNT][460];
-static int peaks_len[S_COUNT] = { -1, -1, -1, -1 };
+static int peaks_len[S_COUNT] = { -1, -1, -1, -1, -1, -1, -1 };
 static int flash_seen[TRACKS]; static uint64_t flash_at[TRACKS];
 
 static int trk(void) { return (int)(P(P_SELECT) + 0.5f) - 1 & 1; }
@@ -570,17 +716,19 @@ static const char *const HELP_START[] = {
   "ENC 1-4", "the values shown", "K1-K6", "the pages", "F1 REC", "record IN 1",
   "F2 CHOP", "8 or 16 slices", "F3 REV", "reverse the slice", "F4 HALF", "half time",
   "F5 FREEZE", "hold: repeat", "F6 RAND", "new pattern", "SHIFT+F6", "clear pattern", "SHIFT+F4", "mute the track",
-  "PLAY · STOP", "the sequencer", "ENTER", "play the slice", "RETURN", "start page" };
+  "PLAY · STOP", "the sequencer", "ENTER", "play the slice", "RETURN", "start page",
+  "SHIFT+ENTER", "pattern into chain", "SHIFT+RETURN", "chain off" };
 static const char *const HELP_SEQ[] = {
   "A", "choose the step", "B", "its slice / off", "DATA push", "step on / off", "ENC 1", "slice", "ENC 2", "tune",
-  "ENC 3", "accent", "ENC 4", "probability", "PADS", "steps on / off", "SHIFT + A", "the track", "RETURN", "start page" };
+  "ENC 3", "accent", "SHIFT + ENC 3", "ratchet 1-4", "ENC 4", "probability", "PADS", "steps on / off", "SHIFT + A", "the track", "RETURN", "start page" };
 
 static void rand_pattern(int t, int clear)
 {
   int p = cur_pat & 3, n = t_chop[t];
   for (int s = 0; s < STEPS; s++) {
-    pat[t][p][s] = 0; ptune[t][p][s] = 0; pacc[t][p][s] = 0; pprob[t][p][s] = 100;
+    pat[t][p][s] = 0; ptune[t][p][s] = 0; pacc[t][p][s] = 0; pprob[t][p][s] = 100; pratch[t][p][s] = 0;
     if (clear) continue;
+    if (t == 0 && s % 4 && vd_rand() % 10 == 0) pratch[t][p][s] = (uint8_t)(2 + vd_rand() % 2);   /* v0.4: now and then a roll */
     int on = t == 0 ? (s == 0 || (int)(vd_rand() % 100) < 45) : (int)(vd_rand() % 100) < 22;
     if (!on) continue;
     pat[t][p][s] = (uint8_t)(1 + vd_rand() % (uint32_t)n);
@@ -598,7 +746,7 @@ static const uint8_t PV[] = { P_PITCH1, P_PITCH2, P_ATT1, P_ATT2, P_REL1, P_REL2
   P_SPACE, P_WOBBLE, P_WRATE, P_SWING, P_TEMPO, P_DRIVE, P_LVL1, P_LVL2, P_HALF, P_REPEAT };
 #define NPV ((int)sizeof PV)
 typedef struct { uint8_t src[2], chop[2], choke[2]; float v[21]; uint8_t bar[2][16]; } fpreset;
-static const fpreset FP[8] = {
+static const fpreset FP[NFAC] = {
   /* NIGHT BUS – the 2-step break and the ghost, 138 */
   { { S_BREAK, S_VOX }, { 16, 8 }, { 1, 0 },
     { 0, -2, 1, 30, 90, 700, .12f, .65f, .3f, .45f, .3f, .7f, .35f, .6f, 30, 138, .3f, .9f, .55f, 0, 1 },
@@ -631,6 +779,47 @@ static const fpreset FP[8] = {
   { { S_BREAK, S_REC }, { 16, 16 }, { 1, 0 },
     { 0, 0, 1, 5, 90, 300, .1f, .3f, 0, 0, 0, .5f, 0, .6f, 0, 138, 0, .9f, .8f, 0, 1 },
     { { 1, 0, 2, 0, 3, 0, 4, 0, 5, 0, 6, 0, 7, 0, 8, 0 }, { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 } } },
+  /* v0.4 – DUBPLATE 140: half time at 140, the break low, dark chords ducking under it */
+  { { S_BREAK, S_CHORDS }, { 16, 8 }, { 1, 0 },
+    { -5, -12, 1, 120, 120, 1600, .1f, .6f, .35f, .25f, .15f, .8f, .3f, .4f, 15, 140, .55f, 1, .7f, 1, 0 },
+    { { 1, 0, 0, 0, 0, 0, 0, 0, 5, 0, 0, 6, 0, 0, 0, 0 }, { 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0 } } },
+  /* v0.4 – SPEED GARAGE: a pumping, brighter break, chopped ghost stabs */
+  { { S_BREAK, S_VOX }, { 16, 16 }, { 1, 1 },
+    { 1, 0, 1, 15, 80, 400, .08f, .4f, .15f, .3f, .05f, .55f, .15f, .8f, 35, 132, .5f, .95f, .5f, 0, 1 },
+    { { 1, 0, 2, 8, 3, 0, 4, 0, 1, 0, 6, 8, 7, 0, 3, 4 }, { 0, 0, 0, 0, 5, 0, 0, 0, 0, 0, 0, 0, 9, 0, 10, 0 } } },
+  /* v0.4 – DEEP 2-STEP: a lazy swing, the ghost far back, long space */
+  { { S_BREAK, S_VOX }, { 16, 8 }, { 1, 0 },
+    { -1, -5, 1, 50, 100, 1200, .14f, .75f, .4f, .3f, .35f, .85f, .3f, .5f, 45, 132, .3f, .85f, .6f, 0, 1 },
+    { { 1, 0, 2, 0, 3, 0, 0, 8, 5, 0, 6, 0, 7, 0, 0, 4 }, { 3, 0, 0, 0, 0, 0, 0, 0, 7, 0, 0, 0, 0, 0, 0, 0 } } },
+  /* v0.4 – ROLLER: straight eighths that roll into ratchets */
+  { { S_BREAK, S_VOX }, { 16, 8 }, { 1, 0 },
+    { 0, -3, 1, 40, 85, 900, .1f, .6f, .25f, .4f, .2f, .7f, .25f, .6f, 28, 138, .4f, .9f, .55f, 0, 2 },
+    { { 1, 0, 2, 0, 3, 0, 4, 0, 5, 0, 6, 0, 7, 0, 8, 0 }, { 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 6, 0, 0, 0, 0, 0 } } },
+  /* v0.4 – RAVE 92: the hardcore break and minor stabs. HALF on: a step is an eighth, so the sixteen slices (eighths of
+     the two-bar break) play the whole break at its own speed */
+  { { S_RAVEBRK, S_STAB }, { 16, 8 }, { 1, 1 },
+    { 0, 0, 1, 1, 400, 450, .06f, .3f, .05f, .1f, 0, .45f, .05f, .8f, 0, 140, .25f, .95f, .6f, 1, 1 },
+    { { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16 }, { 1, 0, 1, 0, 3, 0, 3, 0, 4, 0, 4, 0, 7, 0, 7, 0 } } },   /* stabs on every beat: C C Eb Eb F F G G */
+  /* v0.4 – HOOVER DIVE: the break pushed to 148 (HALF on, as RAVE 92), hoovers swooping over it */
+  { { S_RAVEBRK, S_HOOVER }, { 16, 8 }, { 1, 1 },
+    { 1, 0, 1, 2, 400, 600, .08f, .25f, .05f, .1f, 0, .5f, .05f, .8f, 0, 148, .3f, .95f, .55f, 1, 1 },
+    { { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16 }, { 1, 0, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 4, 0, 0, 0 } } },
+  /* v0.4 – WAREHOUSE: the 2-step break straightened into a rave, stabs on the off-beats, a rolling fill */
+  { { S_BREAK, S_STAB }, { 16, 8 }, { 1, 1 },
+    { 0, -2, 1, 1, 90, 400, .1f, .4f, .1f, .25f, 0, .6f, .12f, .7f, 5, 135, .4f, .9f, .65f, 0, 1 },
+    { { 1, 0, 2, 0, 3, 0, 4, 0, 5, 0, 6, 0, 7, 0, 8, 0 }, { 0, 0, 5, 0, 0, 0, 5, 0, 0, 0, 6, 0, 0, 0, 7, 0 } } },
+};
+/* v0.4: per factory preset – how far the ghost ducks, and the drums' ratchets (P1-P3; 0 = one hit) */
+static const float FP_DUCK[NFAC] = { 0, 0, 0, 0, 0, 0, 0, 0, .7f, .4f, .5f, .45f, .3f, .35f, .3f };
+static const uint8_t FP_RAT[NFAC][16] = {
+  { 0 }, { 0 }, { 0 }, { 0 }, { 0 }, { 0 }, { 0 }, { 0 },
+  { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0 },
+  { 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3, 0 },
+  { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2 },
+  { 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 3, 0, 4, 0 },
+  { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0 },
+  { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3, 4 },
+  { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 3, 0 },
 };
 typedef struct {
   uint8_t used, src[2], chop[2], choke[2], rev[2][16]; int8_t tune[2][16];
@@ -638,6 +827,9 @@ typedef struct {
   float v[21];
 } upreset;
 static upreset USERP[8];
+/* v0.4: what a USER slot keeps on top of v0.3's – in user4.bin, so the old user.bin still loads */
+typedef struct { uint8_t ratch[2][PATS][STEPS]; float duck; } upreset4;
+static upreset4 USERP4[8];
 static int toast_until_set; static uint64_t toast_until; static char toast[32];
 
 static void patterns_from_bar(int t, const uint8_t *bar, int n)
@@ -649,6 +841,7 @@ static void patterns_from_bar(int t, const uint8_t *bar, int n)
     if (p == 2 && s >= 12) { int r = bar[4] ? bar[4] : bar[0]; if (t == 0) v = (s & 1) ? (r > n ? 1 : r) : v; else if (s == 15) v = bar[0] ? bar[0] : 1; }   /* P3: a fill */
     if (p == 3 && (s % 8) && t == 0) v = 0;                                      /* P4: a breakdown */
     pat[t][p][s] = (uint8_t)v; ptune[t][p][s] = 0; pacc[t][p][s] = (s % 4 == 0); pprob[t][p][s] = (p == 2 && s >= 12) ? 75 : 100;
+    pratch[t][p][s] = 0;
   }
 }
 
@@ -656,9 +849,9 @@ static void default_patterns(void);
 static void apply_preset(int k)
 {
   if (k < 0 || k >= NPRE) return;
-  if (k >= 8 && !USERP[k - 8].used) return;
+  if (k >= NFAC && !USERP[k - NFAC].used) return;
   cur_preset = k;
-  if (k < 8) {
+  if (k < NFAC) {
     const fpreset *f = &FP[k];
     for (int tr = 0; tr < TRACKS; tr++) {
       t_src[tr] = f->src[tr]; t_chop[tr] = f->chop[tr]; t_choke[tr] = f->choke[tr];
@@ -667,8 +860,15 @@ static void apply_preset(int k)
     }
     for (int i = 0; i < NPV; i++) vibe_param_set(PV[i], f->v[i]);
     if (k == 0) default_patterns();             /* NIGHT BUS: its hand-made four */
+    for (int p = 0; p < 3; p++) for (int s = 0; s < STEPS; s++) if (pat[0][p][s]) pratch[0][p][s] = FP_RAT[k][s];
+    vibe_param_set(P_DUCK, FP_DUCK[k]);
+    if (k == 12)                                /* RAVE 92: every stab as hard as the next, no fill or variation on them */
+      for (int p = 0; p < PATS; p++) for (int s = 0; s < STEPS; s++) { pacc[1][p][s] = 1; if (p < 3) pat[1][p][s] = f->bar[1][s]; }
   } else {
-    const upreset *u = &USERP[k - 8];
+    const upreset4 *u4 = &USERP4[k - NFAC];
+    for (int tr = 0; tr < TRACKS; tr++) for (int p = 0; p < PATS; p++) for (int s = 0; s < STEPS; s++) pratch[tr][p][s] = u4->ratch[tr][p][s] <= 4 ? u4->ratch[tr][p][s] : 0;
+    vibe_param_set(P_DUCK, vd_clamp(u4->duck, 0, 1));
+    const upreset *u = &USERP[k - NFAC];
     for (int tr = 0; tr < TRACKS; tr++) {
       t_src[tr] = u->src[tr] < S_COUNT ? u->src[tr] : 0; t_chop[tr] = u->chop[tr] == 8 ? 8 : 16; t_choke[tr] = u->choke[tr] & 1;
       for (int i = 0; i < 16; i++) { s_rev[tr][i] = u->rev[tr][i] & 1; s_tune[tr][i] = u->tune[tr][i]; }
@@ -685,7 +885,7 @@ static void apply_preset(int k)
 
 static void save_user(void)
 {
-  int slot = cur_preset >= 8 ? cur_preset - 8 : -1;
+  int slot = cur_preset >= NFAC ? cur_preset - NFAC : -1;
   if (slot < 0) { for (int i = 0; i < 8; i++) if (!USERP[i].used) { slot = i; break; } }
   if (slot < 0) slot = 7;
   upreset *u = &USERP[slot];
@@ -698,10 +898,15 @@ static void save_user(void)
     }
   }
   for (int i = 0; i < NPV; i++) u->v[i] = vibe_param_get(PV[i]);
+  upreset4 *u4 = &USERP4[slot];
+  for (int tr = 0; tr < TRACKS; tr++) for (int p = 0; p < PATS; p++) for (int s = 0; s < STEPS; s++) u4->ratch[tr][p][s] = pratch[tr][p][s];
+  u4->duck = vibe_param_get(P_DUCK);
   vibe_store_write("user.bin", USERP, (int)sizeof USERP);
-  cur_preset = 8 + slot; vibe_param_set(P_PRESET, (float)cur_preset);
-  const char *a = "SAVED  "; int n = 0; while (a[n]) { toast[n] = a[n]; n++; }
-  const char *b = PRE_NAME[cur_preset]; int j = 0; while (b[j] && n < 30) toast[n++] = b[j++]; toast[n] = 0;
+  vibe_store_write("user4.bin", USERP4, (int)sizeof USERP4);
+  cur_preset = NFAC + slot; vibe_param_set(P_PRESET, (float)cur_preset);
+  char m[32]; const char *a = "SAVED  "; int n = 0; while (a[n]) { m[n] = a[n]; n++; }
+  const char *b = PRE_NAME[cur_preset]; int j = 0; while (b[j] && n < 30) m[n++] = b[j++]; m[n] = 0;
+  int q2 = 0; while (m[q2]) { toast[q2] = m[q2]; q2++; } toast[q2] = 0;
   toast_until = vibe_frames() + (uint64_t)(SR * 1.5f); toast_until_set = 1;
 }
 
@@ -711,7 +916,7 @@ static void step_preset(int k)
   for (int m = 0; m < n; m++)
     for (int tries = 0; tries < NPRE; tries++) {
       c = (c + dir + NPRE) % NPRE;
-      if (c < 8 || USERP[c - 8].used) break;
+      if (c < NFAC || USERP[c - NFAC].used) break;
     }
   apply_preset(c);
 }
@@ -730,6 +935,7 @@ static void default_patterns(void)
   for (int p = 0; p < PATS; p++) for (int s = 0; s < STEPS; s++) {
     pat[0][p][s] = D[p][s]; pacc[0][p][s] = (s % 4 == 0); pprob[0][p][s] = 100; ptune[0][p][s] = 0;
     pat[1][p][s] = G[p][s]; pacc[1][p][s] = 1; pprob[1][p][s] = s == 14 || s == 15 ? 70 : 100; ptune[1][p][s] = 0;
+    pratch[0][p][s] = 0; pratch[1][p][s] = 0;
   }
   pprob[0][2][11] = 50; pprob[0][2][15] = 60;
 }
@@ -751,8 +957,12 @@ void vibe_on_init(float sample_rate)
   gen_break(SRC[S_BREAK], &L); src_len[S_BREAK] = L;
   gen_vox(SRC[S_VOX], &L); src_len[S_VOX] = L;
   gen_chords(SRC[S_CHORDS], &L); src_len[S_CHORDS] = L;
+  gen_ravebreak(SRC[S_RAVEBRK], &L); src_len[S_RAVEBRK] = L;
+  gen_stab(SRC[S_STAB], &L); src_len[S_STAB] = L;
+  gen_hoover(SRC[S_HOOVER], &L); src_len[S_HOOVER] = L;
   src_len[S_REC] = 0;
   for (int s = 0; s < S_COUNT; s++) { src_gain[s] = 1.0f; src_ratio[s] = 1.0f; }
+  src_ratio[S_RAVEBRK] = (float)RAVE_BREAK_RATE / SR;   /* the CC0 break is stored at 44.1 kHz */
   reverb_init();
   vibe_notes(VIBE_NOTES);
   vibe_keys_octave(2);                         /* the keys from C4 = 60: the slice at its own pitch */
@@ -763,7 +973,9 @@ void vibe_on_init(float sample_rate)
   vf_clicks(1);
   default_patterns();
   if (vibe_store_read("user.bin", USERP, (int)sizeof USERP) != (int)sizeof USERP) memset(USERP, 0, sizeof USERP);
+  if (vibe_store_read("user4.bin", USERP4, (int)sizeof USERP4) != (int)sizeof USERP4) memset(USERP4, 0, sizeof USERP4);
   load_state();
+  load_state4();
   load_rec();
   if (src_len[S_REC] > 0) { float m = 0; for (int i = 0; i < src_len[S_REC]; i++) m = vd_maxf(m, vd_absf(SRC[S_REC][i])); src_gain[S_REC] = m > 0.01f ? vd_minf(20, 0.9f / m) : 1; }
   static const char *const FL[6] = { "REC", "CHOP", "REV", "HALF", "FREEZE", "RAND" };
@@ -809,9 +1021,9 @@ static void page_encoder(int e, float v)
     else if (e == VE_3) { int k = take(e, v); if (k) set_param(P_HALF, k > 0 ? 1 : 0); }
     else { int k = take(e, v); if (k) nudge(P_REPEAT, (float)k); }
     break;
-  case PG_FX:
+  case PG_FX:                                   /* v0.4: DUCK in place of CRACKLE (CRACKLE stays on the start page) */
     if (e == VE_1) nudge(t ? P_SEND2 : P_SEND1, v); else if (e == VE_2) nudge(P_SPACE, v);
-    else if (e == VE_3) nudge(P_CRACKLE, v); else nudge(P_RAIN, v);
+    else if (e == VE_3) nudge(P_DUCK, v); else nudge(P_RAIN, v);
     break;
   case PG_SEQ: {
     int p = cur_pat & 3, s = sel_step & 15;
@@ -819,10 +1031,33 @@ static void page_encoder(int e, float v)
     int k = take(e, v); if (!k) break;
     if (e == VE_1) { int x = pat[t][p][s] + k; int n = t_chop[t]; pat[t][p][s] = (uint8_t)(x < 0 ? 0 : x > n ? n : x); }
     else if (e == VE_2) { int x = ptune[t][p][s] + k; ptune[t][p][s] = (int8_t)(x < -12 ? -12 : x > 12 ? 12 : x); }
+    else if (e == VE_3 && shift) { int r = (pratch[t][p][s] < 2 ? 1 : pratch[t][p][s]) + k; pratch[t][p][s] = (uint8_t)(r <= 1 ? 0 : r > 4 ? 4 : r); }   /* v0.4 */
     else if (e == VE_3) pacc[t][p][s] = k > 0;
   } break;
   }
 }
+
+/* v0.4: the chain – SHIFT + ENTER adds the pattern shown, SHIFT + RETURN clears it */
+static void show_toast(const char *s)
+{
+  int n = 0; while (s[n] && n < 30) { toast[n] = s[n]; n++; } toast[n] = 0;
+  toast_until = vibe_frames() + (uint64_t)(SR * 1.5f); toast_until_set = 1;
+}
+static void chain_text(char *b)                 /* "CHAIN 1 1 2 3" */
+{
+  const char *h = "CHAIN"; int k = 0; while (h[k]) { b[k] = h[k]; k++; }
+  for (int i = 0; i < chain_len && i < CHAIN_MAX; i++) { b[k++] = ' '; b[k++] = (char)('1' + (chain[i] & 3)); }
+  b[k] = 0;
+}
+static void chain_add(void)
+{
+  char b[32];
+  if (chain_len >= CHAIN_MAX) { show_toast("CHAIN FULL (8)"); return; }
+  chain[chain_len] = (uint8_t)(cur_pat & 3);
+  VIBE_RELEASE(); chain_len = chain_len + 1;
+  chain_text(b); show_toast(b);
+}
+static void chain_clear(void) { chain_len = 0; show_toast("CHAIN OFF"); }
 
 static void seq_toggle(int t, int s)
 {
@@ -843,6 +1078,7 @@ void vibe_on_event(const vibe_event *e)
     if (e->id == VB_F5) { frz_btn = e->down; freeze = e->down; break; }
     if (!e->down) break;
     if (e->id == VB_HOME) { help = !help; break; }
+    if (e->id == VB_RETURN && shift) { chain_clear(); break; }
     if (e->id == VB_RETURN) { if (help) help = 0; else page = PG_START; break; }
     if (e->id >= VB_K1 && e->id <= VB_K6) { int pg = PG_SOUND + (e->id - VB_K1); page = page == pg ? PG_START : pg; help = 0; break; }
     switch (e->id) {
@@ -854,7 +1090,8 @@ void vibe_on_event(const vibe_event *e)
     case VB_PLAY: if (!host_leads) { run_want = !running; VIBE_RELEASE(); run_req = run_req + 1; } break;
     case VB_STOP: if (!host_leads && running) { run_want = 0; VIBE_RELEASE(); run_req = run_req + 1; } save_state(); break;
     case VB_ENTER: case VB_DATA_PUSH:
-      if (page == PG_SEQ) seq_toggle(t, sel_step & 15); else trigger(t, sel_slice[t], 0.9f);
+      if (shift) chain_add();
+      else if (page == PG_SEQ) seq_toggle(t, sel_step & 15); else trigger(t, sel_slice[t], 0.9f);
       break;
     default: break;
     }
@@ -993,8 +1230,9 @@ static void header(void)
     vg_text(TRK_NAME[i], x + 33, 9, VG_BOLD, on ? BG : (muted ? MUTED : TRK_COL[i]), VG_CENTER);
     x += 72;
   }
-  b[0] = 'P'; vg_itoa((cur_pat & 3) + 1, b + 1);
-  vg_text(b, 340, 9, VG_MED, TXT, VG_LEFT);
+  int chained = chain_len > 0;                       /* v0.4: with a chain, the pattern playing now, in green */
+  b[0] = 'P'; vg_itoa(((chained ? play_pat : cur_pat) & 3) + 1, b + 1);
+  vg_text(b, 340, 9, VG_MED, chained ? 0x6EE7A8 : TXT, VG_LEFT);
   const vibe_transport_info *tp = vibe_transport();
   float bpm = host_leads ? tp->bpm : P(P_TEMPO);
   vg_itoa((int)(bpm + 0.5f), b);
@@ -1064,6 +1302,7 @@ static void seq_grid(void)
     if (v && ptune[t][p][s]) { int tu = ptune[t][p][s]; b[0] = tu > 0 ? '+' : '-'; vg_itoa(tu > 0 ? tu : -tu, b + 1); vg_text(b, x + 26, y + 42, VG_SMALL, fg, VG_CENTER); }
     if (v) { int pr = pprob[t][p][s]; vg_rect(x + 6, y + 66, 41, 4, vg_mix(bg, BG, 0.5f)); vg_rect(x + 6, y + 66, 41 * pr / 100, 4, fg); }
     vg_text(vg_itoa(s + 1, b), x + 5, y + 3, VG_SMALL, v ? vg_mix(fg, bg, 0.45f) : 0x3A4558, VG_LEFT);
+    if (v && pratch[t][p][s] >= 2) { b[0] = 'x'; vg_itoa(pratch[t][p][s], b + 1); vg_text(b, x + 48, y + 3, VG_SMALL, fg, VG_RIGHT); }   /* v0.4 */
   }
 }
 
@@ -1112,7 +1351,17 @@ void vibe_on_draw(uint16_t *fb)
   switch (page) {
   case PG_START:
     if (toast_until_set && vibe_frames() < toast_until) vg_text(toast, 12, 42, VG_BIG, 0x6EE7A8, VG_LEFT);
-    else vg_text(PRE_NAME[cur_preset], 12, 42, VG_BIG, TXT, VG_LEFT);
+    else {
+      int w = vg_text(PRE_NAME[cur_preset], 12, 42, VG_BIG, TXT, VG_LEFT);
+      if (chain_len > 0) {                              /* v0.4: the chain, the pattern playing now in the track's colour */
+        int x = 12 + w + 14, cl = chain_len, pl = play_pat & 3, on = step_now >= 0;
+        x += vg_text("CHAIN", x, 49, VG_SMALL, MUTED, VG_LEFT) + 6;
+        for (int i = 0; i < cl && i < CHAIN_MAX; i++) {
+          char d[2] = { (char)('1' + (chain[i] & 3)), 0 };
+          x += vg_text(d, x, 47, VG_MED, on && (chain[i] & 3) == pl ? tc : TXT, VG_LEFT) + 6;
+        }
+      }
+    }
     vg_text(SRC_NAME[s], 468, 39, VG_SMALL, MUTED, VG_RIGHT);
     b[0] = 0; { const char *pre = "SLICE "; int k = 0; while (pre[k]) { b[k] = pre[k]; k++; } vg_itoa(sel_slice[t] + 1, b + k); while (b[k]) k++; b[k++] = '/'; vg_itoa(t_chop[t], b + k); }
     vg_text(b, 468, 54, VG_SMALL, tc, VG_RIGHT);
@@ -1164,7 +1413,7 @@ void vibe_on_draw(uint16_t *fb)
     float cr = P(P_CRACKLE);
     for (int k = 0; k < (int)(cr * 24); k++) { uint32_t hsh = (uint32_t)(k * 40503u + (uint32_t)(fr / 2400) * 9176u); vg_rect(10 + (int)(hsh % 460), 44 + (int)((hsh >> 9) % 170), 2, 2, 0xB0B8C8); }
     vg_text("SPACE", 240, 100, VG_HUGE, vg_mix(tc, BG, 1.0f - 0.35f - 0.6f * P(P_SPACE)), VG_CENTER);
-    pcol(0, "SEND", t ? P_SEND2 : P_SEND1, tc); pcol(1, "SPACE", P_SPACE, tc); pcol(2, "CRACKLE", P_CRACKLE, tc); pcol(3, "RAIN", P_RAIN, tc);
+    pcol(0, "SEND", t ? P_SEND2 : P_SEND1, tc); pcol(1, "SPACE", P_SPACE, tc); pcol(2, "DUCK", P_DUCK, tc); pcol(3, "RAIN", P_RAIN, tc);
   } break;
   case PG_SEQ: {
     seq_grid();
@@ -1172,7 +1421,8 @@ void vibe_on_draw(uint16_t *fb)
     if (v) vg_itoa(v, b); else { b[0] = 'O'; b[1] = 'F'; b[2] = 'F'; b[3] = 0; }
     column(0, "SLICE", b, tc, -1);
     { int tu = ptune[t][p][st]; if (tu) { c2[0] = tu > 0 ? '+' : '-'; vg_itoa(tu > 0 ? tu : -tu, c2 + 1); } else { c2[0] = '0'; c2[1] = 0; } column(1, "TUNE st", c2, tc, -1); }
-    column(2, "ACCENT", pacc[t][p][st] ? "ON" : "OFF", tc, -1);
+    if (shift) { int r = pratch[t][p][st]; b[0] = 'x'; vg_itoa(r < 2 ? 1 : r, b + 1); column(2, "RATCHET", b, tc, -1); }   /* v0.4 */
+    else column(2, "ACCENT", pacc[t][p][st] ? "ON" : "OFF", tc, -1);
     vg_itoa(pprob[t][p][st], b); column(3, "PROB %", b, tc, (float)pprob[t][p][st] / 100.0f);
   } break;
   }

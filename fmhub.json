@@ -1,5 +1,5 @@
 {
-  "what": "A two-track sample chopper for night-bus garage. A 2-step break and a ghost vocal, cut into 8 or 16 slices, played from pads, keys and a 16-step sequencer, smeared through tape wobble, blur, crackle, rain and a dark reverb. Record IN 1 and chop it on the beat. Eight presets.",
+  "what": "A two-track sample chopper for night-bus garage and oldschool rave. Breaks, ghost vocals, rave stabs and hoovers cut into slices, played from pads, keys and a 16-step sequencer with ratchets and a pattern chain, ducking, tape wobble and dark reverb. Record IN 1 and chop it. Fifteen presets.",
   "author": "Bexx",
   "kinds": [
     "groove",
@@ -8,5 +8,5 @@
   "video": "https://github.com/Bexx1984/ghostchop/raw/main/ghostchop_60s.mp4",
   "image": "docs/card.png",
   "color": "#7FA8C9",
-  "sounds": "none"
+  "sounds": "CC0: Versilian Community Sample Library (VCSL) drum hits"
 }
